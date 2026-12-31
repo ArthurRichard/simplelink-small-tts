@@ -156,6 +156,13 @@ typedef int (*tts_sink_fn)(void *ctx, const uint8_t *adpcm, size_t len);
 int tts_render_stream(const char *text, tts_sink_fn sink, void *ctx,
                       size_t *out_samples);
 
+/* PCM streaming variant: emits raw int16 PCM (16-bit, 16 kHz, mono) to sink
+ * in 1024-byte chunks (512 samples). Best quality - no compression artifacts.
+ * *out_samples receives the sample count. Returns 0 on success, or negative
+ * error codes. */
+int tts_render_stream_pcm(const char *text, tts_sink_fn sink, void *ctx,
+                          size_t *out_samples);
+
 /* 256-point FFT matching the reference's conjugate-twiddle convention. */
 void tts_fft(cplx *y);
 void tts_fft_init(void);

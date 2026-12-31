@@ -51,7 +51,7 @@ void adpcm_enc_push(adpcm_enc_t *e, int16_t sample);
 /* Initialize decoder state to the stream's initial state. */
 static inline void adpcm_dec_init(adpcm_state_t *st) {
   st->pred = 0;
-  st->idx = 0;
+  st->idx = 12; /* Match encoder: start at step size 28 */
 }
 
 /* Decode sample `sampleIdx` (0-based, within the encoded range) from the

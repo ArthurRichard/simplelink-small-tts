@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "dicts.h"
+#include "fastmath.h"
 #include "tts_internal.h"
 #include "weights.h"
 
@@ -24,9 +25,11 @@
  * FE_TONEAREST mode matches. */
 static inline float py_round(float x) { return nearbyintf(x); }
 
-/* Reference tanh: 2/(1 + 2.718281828^(-2x)) - 1, i.e. tanh(x). */
+/* Reference tanh: 2/(1 + 2.718281828^(-2x)) - 1, i.e. tanh(x).
+ * fast_expf (~2e-6 rel err) keeps the planning stage off the slow libc
+ * expf, consistent with predict.c/spectrum.c/synth.c. */
 static inline float tts_tanh(float x) {
-  return 2.0f / (1.0f + expf(-2.0f * x)) - 1.0f;
+  return 2.0f / (1.0f + fast_expf(-2.0f * x)) - 1.0f;
 }
 
 static inline float hw(int row, int col) {
@@ -40,7 +43,9 @@ static inline bool phone_is_vowel(int c) {
 
 /* (1j ** (j*1.38)).real == cos(pi * j * 1.38 / 2). */
 static inline float beat_value(int j) {
-  return cosf((float)M_PI * (float)j * 1.38f * 0.5f);
+  float c, s;
+  fast_sincosf((float)M_PI * (float)j * 1.38f * 0.5f, &s, &c);
+  return c;
 }
 
 typedef struct {
@@ -111,7 +116,8 @@ int tts_plan(const phone_feat *phones, int nphones, char punc, plan_t *plan) {
     pu /= 16.0f;
 
     float weak = pf->weak ? 1.0f : 0.0f;
-    int dur = (int)py_round(16.0f * powf(2.0f, logdur / 1.7f) *
+    /* 2^x == fast_exp2f(x); the ~5e-9 rel err is far below the int cast. */
+    int dur = (int)py_round(16.0f * fast_exp2f(logdur / 1.7f) *
                             (1.0f - 0.14f * weak) + 1.5f);
     if (dur < 7) dur = 7;
     if (dur > 47) dur = 47;
@@ -197,7 +203,7 @@ int tts_plan(const phone_feat *phones, int nphones, char punc, plan_t *plan) {
     if (hi > size) hi = size;
     for (int k = lo; k < hi; k++) {
       float u = ((float)k - j) / 25.0f;
-      plan->pitch[k] += (0.18f + 0.41f * y) * expf(-(u * u));
+      plan->pitch[k] += (0.18f + 0.41f * y) * fast_expf(-(u * u));
     }
   }
 

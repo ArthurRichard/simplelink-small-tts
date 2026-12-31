@@ -7,16 +7,20 @@
 Streaming architecture (ported from the i2secho example):
 
   BLE write (text char) -> TtsAudio_speak() -> producer task (static stack)
-      producer: tts_render_stream() --512-byte IMA ADPCM chunks--> ringSink
+      producer: tts_render_stream[_pcm]() --1 KB chunks--> ringSink
       ring:     single-producer/single-consumer byte ring (sem-gated)
       I2S write callback (HWI): refills each finished transaction directly
-                 from the ring (ADPCM -> stereo int16) and re-queues it onto
+                 from the ring (mono -> stereo int16) and re-queues it onto
                  i2sWriteList, keeping the I2S write chain continuous. No
                  treatment thread is needed: the refill is deterministic
                  and non-blocking, and the shared OSAL heap is too small to
                  host another thread stack.
-      underrun: if the ring runs dry the decoder emits silence without
+      underrun: if the ring runs dry the consumer emits silence without
                  advancing, so playback never stalls or glitches state.
+
+Two build-time knobs select the stream format (TTS_AUDIO_PCM: 8-bit PCM or
+IMA ADPCM) and where the ring lives (TTS_RING_GPRAM: GPRAM or SRAM). Both
+default to CACHE_AS_RAM, which keeps a plain build on its old behaviour.
 
 ******************************************************************************
 
@@ -66,8 +70,47 @@ Streaming architecture (ported from the i2secho example):
 #define INPUT_OPTION           AudioCodec_MIC_NONE
 #define OUTPUT_OPTION          AudioCodec_SPEAKER_HP
 
-/* Ring buffer configuration */
-#define TTS_RING_BYTES         4096
+/* Two independent build-time knobs. Both default off CACHE_AS_RAM so that a
+ * plain build behaves as it always did, but either can be overridden with a
+ * compiler define (-D...) without touching this file.
+ *
+ * TTS_AUDIO_PCM  1 = uncompressed 8-bit PCM, 0 = IMA ADPCM (4-bit).
+ *     PCM is the better codec and needs no decoder on the ISR path; ADPCM
+ *     costs the encoder's quantization noise but carries the same audio in
+ *     a quarter of the bytes.
+ *
+ * TTS_RING_GPRAM 1 = place the ring in GPRAM, 0 = leave it in SRAM.
+ *     GPRAM is the 8 KB instruction cache turned into ordinary RAM by
+ *     CACHE_AS_RAM (main() then keeps VIMS out of cache mode). Putting the
+ *     ring there hands those 8 KB back to the SRAM heap. The region only
+ *     exists in the linker command file under the CACHE_AS_RAM guard, so it
+ *     cannot be forced on without that define - see the check below. */
+#if defined(CACHE_AS_RAM)
+#define TTS_GPRAM_AVAILABLE    1
+#else
+#define TTS_GPRAM_AVAILABLE    0
+#endif
+
+#ifndef TTS_AUDIO_PCM
+#define TTS_AUDIO_PCM          TTS_GPRAM_AVAILABLE
+#endif
+
+#ifndef TTS_RING_GPRAM
+#define TTS_RING_GPRAM         TTS_GPRAM_AVAILABLE
+#endif
+
+#if TTS_RING_GPRAM && !TTS_GPRAM_AVAILABLE
+#error "TTS_RING_GPRAM=1 needs CACHE_AS_RAM: the linker only declares the GPRAM region under that guard."
+#endif
+
+/* Ring buffer configuration. The size depends on the codec, not on where the
+ * ring lives: 8-bit PCM stores one byte per sample, ADPCM packs two samples
+ * into a byte. */
+#if TTS_AUDIO_PCM
+#define TTS_RING_BYTES         8192  /* 8-bit PCM: 512 ms of audio */
+#else
+#define TTS_RING_BYTES         4096  /* IMA ADPCM: 1000 ms of audio */
+#endif
 
 /* Producer task priority */
 #define TTS_PROD_PRIORITY      1
@@ -110,7 +153,12 @@ volatile uint32_t ttsTrace;
 //! Globals
 //*****************************************************************************
 
-/* Ring buffer for streaming ADPCM data */
+/* Ring buffer for the streaming audio. When TTS_RING_GPRAM is set this is the
+ * only thing in GPRAM, so it lands there and hands TTS_RING_BYTES back to the
+ * SRAM heap; otherwise it stays in SRAM like everything else. */
+#if TTS_RING_GPRAM
+__attribute__((section(".gpram_ring")))
+#endif
 static uint8_t ttsRing[TTS_RING_BYTES];
 static ring_t ttsRingBuf;
 static sem_t semRingData;
@@ -161,11 +209,16 @@ static I2S_Transaction *i2sTransactionList[NUMBUFS] = {&i2sTransaction1,
 /* Semaphore for I2S error handling */
 static sem_t semErrorCallback;
 
-/* Playback position tracking */
+/* Playback position. PCM mode only needs the read cursor (one ring byte is
+ * one sample). ADPCM mode packs two samples per byte, so it also carries the
+ * last byte read, which nibble of it is next, and the decoder state - which
+ * must stay continuous across the whole stream, not just one transaction. */
 typedef struct {
-    uint8_t  curByte;
-    uint32_t sampleInByte; /* 0 = high nibble, 1 = low nibble */
+    uint8_t  curByte;      /* PCM: unused; ADPCM: last byte read from ring */
+    uint32_t sampleInByte; /* ADPCM: 0 = high nibble, 1 = low nibble */
+#if !TTS_AUDIO_PCM
     adpcm_state_t dec;
+#endif
 } tts_play_pos_t;
 
 static tts_play_pos_t ttsPlayPos;
@@ -199,9 +252,16 @@ static Task_Params ttsDispatchTaskParams;
 //*****************************************************************************
 static void ttsProducerFxn(UArg arg0, UArg arg1);
 static void ttsDispatchFxn(UArg arg0, UArg arg1);
-static int ringSink(void *ctx, const uint8_t *adpcm, size_t len);
+static int ringSink(void *ctx, const uint8_t *data, size_t len);
+#if TTS_AUDIO_PCM
+static bool ttsReadPcmSample(tts_play_pos_t *pos, int16_t *sample,
+                             uint32_t *bytesFreed, bool *underrun);
+#define ttsReadSample ttsReadPcmSample
+#else
 static bool ttsDecodeSample(tts_play_pos_t *pos, int16_t *sample,
                             uint32_t *bytesFreed, bool *underrun);
+#define ttsReadSample ttsDecodeSample
+#endif
 static void fillTransactionWithTts(I2S_Transaction *transaction,
                                    tts_play_pos_t *pos);
 static void writeCallbackFxn(I2S_Handle handle, int_fast16_t status,
@@ -216,22 +276,22 @@ static void errCallbackFxn(I2S_Handle handle, int_fast16_t status,
 /*********************************************************************
  * @fn      ringSink
  *
- * @brief   Producer-side sink: push one ADPCM chunk into the ring.
+ * @brief   Producer-side sink: push one chunk (PCM or ADPCM) into the ring.
  *          Blocks (semaphore-gated) while the ring is full so the
  *          producer paces itself against the consumer.
  *
  * @param   ctx - Ring buffer context
- * @param   adpcm - ADPCM data
- * @param   len - Length of data
+ * @param   data - Audio data (PCM or ADPCM)
+ * @param   len - Length of data in bytes
  *
  * @return  0 on success, -1 on error
  */
-static int ringSink(void *ctx, const uint8_t *adpcm, size_t len)
+static int ringSink(void *ctx, const uint8_t *data, size_t len)
 {
     ring_t *ring = (ring_t *)ctx;
     size_t done = 0;
     while (done < len) {
-        uint32_t written = ring_write(ring, adpcm + done,
+        uint32_t written = ring_write(ring, data + done,
                                       (uint32_t)(len - done));
         if (written == 0) {
             if (sem_wait(&semRingSpace) == -1) {
@@ -245,14 +305,54 @@ static int ringSink(void *ctx, const uint8_t *adpcm, size_t len)
     return 0;
 }
 
+#if TTS_AUDIO_PCM
+/*********************************************************************
+ * @fn      ttsReadPcmSample
+ *
+ * @brief   Read the next sample of the 8-bit PCM stream (unsigned,
+ *          centered at 128) and widen it to 16-bit signed.
+ *
+ * @param   pos - Playback position (unused: one ring byte is one sample)
+ * @param   sample - Output sample (16-bit signed)
+ * @param   bytesFreed - Number of ring bytes freed
+ * @param   underrun - Underrun flag
+ *
+ * @return  true if sample read, false if underrun
+ */
+static bool ttsReadPcmSample(tts_play_pos_t *pos, int16_t *sample,
+                             uint32_t *bytesFreed, bool *underrun)
+{
+    *underrun = false;
+    *bytesFreed = 0;
+
+    uint8_t pcmSample;
+    uint32_t bytesRead = ring_read(&ttsRingBuf, &pcmSample, 1);
+
+    if (bytesRead < 1)
+    {
+        /* Not enough data. Emit silence */
+        *underrun = !ttsStreamDone;
+        *sample = 0;
+        return false;
+    }
+
+    /* Convert 8-bit unsigned (centered at 128) to 16-bit signed */
+    *sample = (int16_t)(((int)pcmSample - 128) << 8);
+    *bytesFreed = 1;
+    return true;
+}
+
+#else
 /*********************************************************************
  * @fn      ttsDecodeSample
  *
- * @brief   Decode the next sample of the continuous stream.
+ * @brief   Decode the next sample of the IMA ADPCM stream. One ring byte
+ *          carries two samples (high nibble first), so a byte is only
+ *          fetched every other call.
  *
- * @param   pos - Playback position
- * @param   sample - Output sample
- * @param   bytesFreed - Number of ring bytes freed
+ * @param   pos - Playback position and decoder state
+ * @param   sample - Output sample (16-bit signed)
+ * @param   bytesFreed - Ring bytes freed (1 once a whole byte is consumed)
  * @param   underrun - Underrun flag
  *
  * @return  true if sample decoded, false if underrun
@@ -263,28 +363,36 @@ static bool ttsDecodeSample(tts_play_pos_t *pos, int16_t *sample,
     *underrun = false;
     *bytesFreed = 0;
 
-    if (pos->sampleInByte == 0)
+    /* Fetch the next byte when the current one is exhausted. On underrun the
+     * cursor does not advance and the decoder state is left untouched, so the
+     * stream stays in step and decoding resumes where it stopped. */
+    if ((pos->sampleInByte & 1) == 0)
     {
-        if (ring_read(&ttsRingBuf, &pos->curByte, 1) == 0)
+        if (ring_read(&ttsRingBuf, &pos->curByte, 1) < 1)
         {
-            /* No byte available. Emit silence but do NOT advance the decoder */
             *underrun = !ttsStreamDone;
             *sample = 0;
             return false;
         }
-        (*bytesFreed)++;
     }
 
-    *sample = adpcm_dec_sample(&pos->dec, &pos->curByte, pos->sampleInByte);
-    pos->sampleInByte ^= 1u;
+    /* sampleInByte selects the nibble within the byte we just read. */
+    *sample = adpcm_dec_sample(&pos->dec, &pos->curByte, pos->sampleInByte & 1);
+    pos->sampleInByte++;
+
+    if ((pos->sampleInByte & 1) == 0)
+    {
+        *bytesFreed = 1; /* the byte is fully consumed */
+    }
     return true;
 }
+#endif /* TTS_AUDIO_PCM */
 
 /*********************************************************************
  * @fn      fillTransactionWithTts
  *
  * @brief   Fill an I2S transaction with TTS audio data (stereo
- *          duplication of the mono ADPCM stream).
+ *          duplication of the mono PCM stream).
  *
  * @param   transaction - I2S transaction
  * @param   pos - Playback position
@@ -305,16 +413,7 @@ static void fillTransactionWithTts(I2S_Transaction *transaction,
         bool underrun = false;
         uint32_t frameFreed = 0;
 
-        /* ttsDecodeSample() zeroes *bytesFreed on entry and reports the bytes
-         * IT freed (0 or 1) for this one sample, so it must be handed a
-         * scratch variable that we accumulate here. Passing &bytesFreed
-         * directly clobbered the running total on every frame: after the loop
-         * bytesFreed held only the last frame's count -- and frame 63 is
-         * always an odd, non-reading frame (sampleInByte == 1), so it was
-         * always 0. The "bytesFreed > 0" test below therefore never fired,
-         * semRingSpace was never posted, and the producer deadlocked the
-         * first time the ring filled. */
-        if (!ttsDecodeSample(pos, &sample, &frameFreed, &underrun))
+        if (!ttsReadSample(pos, &sample, &frameFreed, &underrun))
         {
             /* Ring empty: silence already emitted */
         }
@@ -396,7 +495,7 @@ static void errCallbackFxn(I2S_Handle handle, int_fast16_t status, I2S_Transacti
 /*********************************************************************
  * @fn      ttsProducerFxn
  *
- * @brief   TTS synthesis producer task: renders the text to ADPCM and
+ * @brief   TTS synthesis producer task: renders the text to PCM and
  *          streams it into the ring buffer. Created with Task_create()
  *          and a static stack (see TTS_PROD_STACK_WORDS); it deletes
  *          itself when the utterance is done.
@@ -417,9 +516,14 @@ static void ttsProducerFxn(UArg arg0, UArg arg1)
     /* Update status to synthesizing */
     TtsProfile_setParameter(TTSPROFILE_STATUS_CHAR, 1, &status);
 
-    /* Render text to ADPCM stream (blocks in ringSink while ring is full) */
+    /* Render the text and stream it into the ring. ringSink blocks while the
+     * ring is full, which paces the producer against playback. */
     TTS_TRACE(7);
+#if TTS_AUDIO_PCM
+    tts_render_stream_pcm(currentText, ringSink, &ttsRingBuf, &streamSamples);
+#else
     tts_render_stream(currentText, ringSink, &ttsRingBuf, &streamSamples);
+#endif
 
     ttsStreamDone = true;
     sem_post(&semRingData);
@@ -486,10 +590,12 @@ bStatus_t TtsAudio_init(void)
         return FAILURE;
     }
 
-    /* Initialize ADPCM decoder */
-    adpcm_dec_init(&ttsPlayPos.dec);
+    /* Initialize playback position */
     ttsPlayPos.curByte = 0;
     ttsPlayPos.sampleInByte = 0;
+#if !TTS_AUDIO_PCM
+    adpcm_dec_init(&ttsPlayPos.dec);
+#endif
 
     /* Open I2S driver. Output-only configuration: SD0 carries the audio
      * out, SD1 is disabled. */
@@ -522,12 +628,11 @@ bStatus_t TtsAudio_init(void)
         List_put(&i2sWriteList, (List_Elem *)i2sTransactionList[k]);
     }
 
-    /* Pre-fill every transaction from the streaming ADPCM ring before I2S
-     * starts. This gives the write hardware valid data from its first
-     * callback. The pre-fill and the write callback share one cursor
-     * (ttsPlayPos): the ADPCM decoder state and the ring tail must advance
-     * continuously across both, or playback would re-decode bytes the
-     * producer has already recycled. */
+    /* Pre-fill every transaction from the ring before I2S starts. This gives
+     * the write hardware valid data from its first callback. The pre-fill and
+     * the write callback share one cursor (ttsPlayPos): in ADPCM mode the
+     * decoder state and the ring tail must advance continuously across both,
+     * or playback would re-decode bytes the producer has already recycled. */
     for (k = 0; k < NUMBUFS; k++)
     {
         fillTransactionWithTts(i2sTransactionList[k], &ttsPlayPos);
@@ -592,12 +697,15 @@ bStatus_t TtsAudio_speak(const char *text, uint16_t length)
      * Draining it here would add a second consumer that races the I2S
      * write-callback ISR, corrupting the ring indices. Any leftover data
      * from a previous utterance is harmless: the producer overwrites it
-     * and the decoder is reset below. */
+     * and the position is reset below. */
 
-    /* Reset the decoder so a new utterance starts from a clean state */
-    adpcm_dec_init(&ttsPlayPos.dec);
+    /* Reset playback position for new utterance. In ADPCM mode the decoder
+     * state restarts with the stream, so the two stay in step. */
     ttsPlayPos.curByte = 0;
     ttsPlayPos.sampleInByte = 0;
+#if !TTS_AUDIO_PCM
+    adpcm_dec_init(&ttsPlayPos.dec);
+#endif
 
     /* Create the producer task with a static stack. The shared OSAL heap
      * has only ~2.7 KB free after BLE stack init, so a heap-allocated

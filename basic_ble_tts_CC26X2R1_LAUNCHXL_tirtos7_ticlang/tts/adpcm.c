@@ -13,8 +13,9 @@ static const int16_t step_table[89] = {
     7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500,
     20350, 22385, 24623, 27086, 29794, 32767};
 
-static const int8_t index_table[16] = {-1, -1, -1, -1, 2, 4, 6, 8,
-                                       -1, -1, -1, -1, 2, 4, 6, 8};
+/* Speech-optimized: more aggressive adaptation for better tracking of speech dynamics */
+static const int8_t index_table[16] = {-1, -1, -1, -1,  3,  5,  7, 10,
+                                       -1, -1, -1, -1,  3,  5,  7, 10};
 
 /* Reconstruction magnitude for magnitude-nibble m (0..7) at the current
  * step. Bit-for-bit what adpcm_dec_sample() applies, so the encoder can
@@ -33,15 +34,16 @@ static inline int16_t clamp16(int v) {
   return (int16_t)v;
 }
 
+/* Floor at index 5 (step size 12) to prevent granular noise in quiet passages */
 static inline int clamp_idx(int v) {
-  if (v < 0) return 0;
+  if (v < 5) return 5;
   if (v > 88) return 88;
   return v;
 }
 
 void adpcm_enc_init(adpcm_enc_t *e, uint8_t *buf, size_t cap) {
   e->st.pred = 0;
-  e->st.idx = 0;
+  e->st.idx = 12; /* Start at step size 28 for better speech dynamics tracking */
   e->buf = buf;
   e->cap = cap;
   e->samples = 0;

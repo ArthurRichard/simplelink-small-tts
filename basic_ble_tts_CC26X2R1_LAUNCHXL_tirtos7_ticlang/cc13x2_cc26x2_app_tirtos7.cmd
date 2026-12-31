@@ -264,23 +264,12 @@ SECTIONS
   GROUP > SRAM
   {
     .data
-    #ifndef CACHE_AS_RAM
     .bss
-    #endif /* CACHE_AS_RAM */
     .vtable
     .vtable_ram
     vtable_ram
     .sysmem
     .nonretenvar
-    /*This keeps ll.o objects out of GPRAM, if no ll.o would be placed here
-      the warning #10068 is supressed.*/
-    #ifdef CACHE_AS_RAM
-    ll_bss
-    {
-      --library=*ll_*.a<ll.o> (.bss)
-      --library=*ll_*.a<ll_ae.o> (.bss)
-    }
-    #endif /* CACHE_AS_RAM */
    .ramVecs
   } LOAD_END(heapStart)
 
@@ -289,10 +278,10 @@ SECTIONS
 
   #ifdef CACHE_AS_RAM
 
-  .bss :
-  {
-    *(.bss)
-  } > GPRAM
+  /* TTS ring buffer placed in GPRAM to save SRAM.  Only this section lives in
+     GPRAM; every other .bss/.data object stays in SRAM so the OSAL heap (and
+     with it the BLE stack) keeps the space it had before. */
+  .gpram_ring : > GPRAM
   #endif /* CACHE_AS_RAM */
 }
 --symbol_map __TI_STACK_SIZE=__STACK_SIZE

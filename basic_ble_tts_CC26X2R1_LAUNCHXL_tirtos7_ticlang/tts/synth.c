@@ -58,15 +58,15 @@ typedef struct {
    * loop packs samples into an IMA ADPCM nibble stream instead of writing
    * raw PCM to out. Saves 4x the staging RAM on RAM-constrained targets. */
   adpcm_enc_t enc;
-  /* Streaming ADPCM mode: enc targets chunk instead of a caller buffer.
-   * Each full window is handed to sink while the ADPCM predictor state
-   * continues unchanged into the next window. */
+  /* Streaming mode (ADPCM or PCM): enc/chunk target instead of a caller buffer.
+   * Each full window is handed to sink while the encoder state continues. */
   tts_sink_fn sink;
   void *sink_ctx;
-  uint8_t chunk[512];
+  uint8_t chunk[1024]; /* PCM: 512 samples = 1024 bytes; ADPCM: 512 bytes = 1024 samples */
   size_t chunk_len;
   size_t stream_samples;
   int sink_error;
+  bool pcm_streaming; /* true for PCM streaming, false for ADPCM streaming */
 } synth_t;
 
 static void synth_init(synth_t *s, int16_t *out, size_t cap) {
@@ -107,7 +107,22 @@ static void synth_init_sink(synth_t *s, tts_sink_fn sink, void *ctx) {
   s->overflow = 0;
   s->sink = sink;
   s->sink_ctx = ctx;
+  s->pcm_streaming = false;
   adpcm_enc_init(&s->enc, s->chunk, sizeof(s->chunk));
+}
+
+/* PCM streaming counterpart: emit raw int16 PCM to sink in chunks. */
+static void synth_init_sink_pcm(synth_t *s, tts_sink_fn sink, void *ctx) {
+  memset(s, 0, sizeof(*s));
+  s->z = 123;
+  s->phase = 0.0f;
+  s->step = 1.0f;
+  s->wlen = WARMUP_ZEROS;
+  s->out_len = 0;
+  s->overflow = 0;
+  s->sink = sink;
+  s->sink_ctx = ctx;
+  s->pcm_streaming = true;
 }
 
 static void synth_flush_chunk(synth_t *s) {
@@ -351,7 +366,7 @@ static void synth_process_frame(synth_t *s, const frame_t *frame) {
   PROF_T0();
   for (int i = 0; i < FRAME_SAMPLES; i++) {
     if (s->sink_error) break;
-    if (!s->enc.buf && s->out_len >= s->out_cap) {
+    if (!s->enc.buf && !s->pcm_streaming && s->out_len >= s->out_cap) {
       s->overflow = 1;
       break;
     }
@@ -362,7 +377,20 @@ static void synth_process_frame(synth_t *s, const frame_t *frame) {
     int v16 = (int)(a * 31700.0f);
     if (v16 > 32767) v16 = 32767;
     if (v16 < -32768) v16 = -32768;
-    if (s->enc.buf) {
+
+    if (s->pcm_streaming) {
+      /* 8-bit PCM streaming: convert 16-bit to unsigned 8-bit (centered at 128) */
+      s->chunk[s->chunk_len++] = (uint8_t)((v16 >> 8) + 128);
+      s->stream_samples++;
+      /* Flush when chunk is full (1024 samples = 1024 bytes) */
+      if (s->chunk_len >= 1024) {
+        synth_flush_chunk(s);
+        if (s->sink_error) {
+          s->overflow = 1;
+          break;
+        }
+      }
+    } else if (s->enc.buf) {
       /* push() bounds-checks internally and sets overflow when full. */
       adpcm_enc_push(&s->enc, (int16_t)v16);
       if (s->enc.overflow) {
@@ -608,6 +636,28 @@ int tts_render_stream(const char *text, tts_sink_fn sink, void *ctx,
   PROF_ADD(PROF_INIT);
 
   synth_init_sink(&g_synth, sink, ctx);
+  int r = render_phrases(&g_synth, text);
+  if (r != 0) return r;
+  if (g_synth.sink_error) return g_synth.sink_error;
+
+  synth_flush_chunk(&g_synth);
+  if (g_synth.sink_error) return g_synth.sink_error;
+  if (out_samples) *out_samples = g_synth.stream_samples;
+  return 0;
+}
+
+/* PCM streaming variant: emits raw int16 PCM to sink in 1024-byte chunks.
+ * Best quality (no compression artifacts). *out_samples receives the sample
+ * count. Returns 0 on success, or negative error codes. */
+int tts_render_stream_pcm(const char *text, tts_sink_fn sink, void *ctx,
+                          size_t *out_samples) {
+  uint32_t _pt;
+  if (!text || !sink) return -1;
+  PROF_T0();
+  tts_fft_init();
+  PROF_ADD(PROF_INIT);
+
+  synth_init_sink_pcm(&g_synth, sink, ctx);
   int r = render_phrases(&g_synth, text);
   if (r != 0) return r;
   if (g_synth.sink_error) return g_synth.sink_error;

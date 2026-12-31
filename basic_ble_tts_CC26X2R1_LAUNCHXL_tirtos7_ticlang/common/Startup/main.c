@@ -145,11 +145,16 @@ int main()
 
   Board_init();
 
-  // Enable iCache prefetching
+  #ifdef CACHE_AS_RAM
+  // retain cache during standby
+  Power_setConstraint(PowerCC26XX_SB_VIMS_CACHE_RETAIN);
+  Power_setConstraint(PowerCC26XX_NEED_FLASH_IN_IDLE);
+  #else
+  // Enable iCache pre-fetching
   VIMSConfigure(VIMS_BASE, TRUE, TRUE);
   // Enable cache
   VIMSModeSet(VIMS_BASE, VIMS_MODE_ENABLED);
-
+  #endif //CACHE_AS_RAM
   /* Register Application callback to trap asserts raised in the Stack */
   RegisterAssertCback(AssertHandler);
 
