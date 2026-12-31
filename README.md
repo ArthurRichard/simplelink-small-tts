@@ -4,7 +4,7 @@ English text-to-speech for the CC2652R1. Write text to a GATT characteristic ove
 the chip synthesizes it in real time, streaming audio to a speaker through a
 TLV320AIC3254 codec on a CC3200AUDBOOST.
 
-The engine is a C port of [small-tts](https://github.com/voxlilt/small-tts), a single-file
+The engine is a C port of [small-tts](https://github.com/rockyfellr/small-tts), a single-file
 Python TTS about 26 KiB including the voice. It was retargeted for the Cortex-M4F and
 built on TI's `basic_ble` example, so everything is controlled over BLE.
 
