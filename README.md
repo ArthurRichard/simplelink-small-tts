@@ -10,40 +10,22 @@ Python TTS. It was retargeted for the Cortex-M4F and built on TI's `basic_ble` e
 ```
 BLE text write to 0xFFF7 (ASCII/UTF-8, <=255 B)
                     →  frontend (G2P)  →  plan  →  predict + spectrum (neural nets)
-                    →  synth (source-filter)  →  PCM or ADPCM  →  ring  →  I2S ISR  →  codec  →  speaker
+                    →  synth (source-filter)  →  PCM  →  ring  →  I2S ISR  →  codec  →  speaker
 ```
 
 Playback starts while rendering is still going: a TI-RTOS producer task renders 1 KB chunks
 into the ring buffer while the I2S interrupt pulls samples out and plays them.
 
-## Audio format: PCM or ADPCM
+## Audio format
 
-Two independent knobs in [`app/app_tts_audio.c`](app/app_tts_audio.c) choose the codec and
-the ring's location:
+The app streams uncompressed 8-bit PCM through a 4 KB ring in SRAM (256 ms of jitter
+margin), and `main()` enables the instruction cache (VIMS prefetch + cache mode). The
+engine still contains the IMA ADPCM encoder/decoder ([`tts/adpcm.c`](tts/adpcm.c)) and the
+`tts_render_stream()` API that emits it, but the BLE app path is PCM-only.
 
-| | `TTS_AUDIO_PCM` | default | override |
-|---|---|---|---|
-| Codec | 1 = 8-bit PCM, 0 = IMA ADPCM | `CACHE_AS_RAM` | `-DTTS_AUDIO_PCM=0` |
-| Ring location | 1 = GPRAM, 0 = SRAM | `CACHE_AS_RAM` | `-DTTS_RING_GPRAM=0` |
-
-`TTS_RING_GPRAM` cannot be forced on without `CACHE_AS_RAM`: the linker only declares the
-GPRAM region under that guard. Ring size follows the codec: 8 KB for PCM, 4 KB for ADPCM.
-
-**Important**: `CACHE_AS_RAM` must reach the compiler, the linker *and* `main.c` for the
-GPRAM build to work. It's set in two places in CCS:
-- *Build → ARM Compiler → Define symbol* — `CACHE_AS_RAM`
-- *Build → ARM Linker → Define symbol* — `CACHE_AS_RAM=1`
-
-### Devices with more RAM do not need any of this
-
-The cache-as-RAM detour exists because the CC2652R1 has only 80 KB of SRAM. On CC13x2x7/CC26x2x7
-(144 KB SRAM) or CC13x4/CC26x4 (256 KB SRAM) parts, you can skip `CACHE_AS_RAM` entirely and run
-ADPCM with the ring in SRAM, keeping the instruction cache on.
-
-### GPRAM and the NV object driver
-
-If audio ever glitches in step with BLE activity, add `-DNVOCMP_RAM_OPTIMIZATION` to the compiler.
-It trades ~500 B of SRAM for never letting NV operations scribble over the GPRAM ring buffer.
+The project still defines `CACHE_AS_RAM`, which only declares the 8 KB GPRAM linker
+region. Nothing is placed there: with the cache on, that 8 KB is the cache's own SRAM
+and the GPRAM region simply stays empty.
 
 ## Differences from the original
 
@@ -67,9 +49,9 @@ Measured on CC2652R1, Release build, tiarmclang -O2:
 | | Size | Notes |
 |---|---:|---|
 | Flash | 233 KB | of 352 KB |
-| SRAM static | 58 KB | of 80 KB |
-| GPRAM | 8 KB | the PCM ring buffer |
-| Free OSAL heap | 15.8 KB | after BLE boot |
+| SRAM static | 61 KB | of 80 KB, includes the 4 KB PCM ring |
+| GPRAM | 0 | region declared (`CACHE_AS_RAM`) but unused - the cache owns that SRAM |
+| Free SRAM | 15 KB | linker-unused after static allocation |
 
 The FFT takes 52-78% of each 5 ms frame. The code now uses [`tts/fastmath.h`](tts/fastmath.h),
 which provides single-precision approximations for transcendentals (8-15 cycles vs 20-40 for
@@ -109,11 +91,10 @@ To build: import the project folder into [CCS (Code Composer Studio)](https://ww
 and make sure the project references it, then build Release. SysConfig generates the
 I2S/I2C/BLE files at compile time. Flash and debug over the on-board XDS110.
 
-The project ships with `CACHE_AS_RAM` defined in Release, so a plain Release build is the PCM
-build with the ring in GPRAM.
-
-To pick a different codec or ring location without touching `CACHE_AS_RAM`, add
-`TTS_AUDIO_PCM=0` or `TTS_RING_GPRAM=0` to the compiler defines.
+The project still defines `CACHE_AS_RAM` in Release (it only declares the GPRAM linker
+region, which stays empty) and `main()` enables the instruction cache unconditionally, so
+a plain Release build is the ship configuration: PCM audio through a 4 KB SRAM ring with
+the cache on.
 
 ## Usage
 

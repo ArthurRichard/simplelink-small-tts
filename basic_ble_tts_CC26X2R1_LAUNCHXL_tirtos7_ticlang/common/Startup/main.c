@@ -145,16 +145,13 @@ int main()
 
   Board_init();
 
-  #ifdef CACHE_AS_RAM
-  // retain cache during standby
-  Power_setConstraint(PowerCC26XX_SB_VIMS_CACHE_RETAIN);
-  Power_setConstraint(PowerCC26XX_NEED_FLASH_IN_IDLE);
-  #else
+  /* Ship configuration: the instruction cache stays on. CACHE_AS_RAM may still
+   * be defined (it only declares the GPRAM linker region, which then simply
+   * stays empty); the TTS ring lives in SRAM. */
   // Enable iCache pre-fetching
   VIMSConfigure(VIMS_BASE, TRUE, TRUE);
   // Enable cache
   VIMSModeSet(VIMS_BASE, VIMS_MODE_ENABLED);
-  #endif //CACHE_AS_RAM
   /* Register Application callback to trap asserts raised in the Stack */
   RegisterAssertCback(AssertHandler);
 

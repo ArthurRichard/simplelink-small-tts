@@ -22,6 +22,24 @@
 #define FRAME_SAMPLES 80
 #define FFT_N 256
 #define WARMUP_ZEROS 128 /* initial zero excitation history */
+
+/* Silence streamed before the first phrase, in 5 ms frames.
+ *
+ * TTS_PRIMER_FRAMES primes the synthesis excitation history (its 384-sample
+ * window settles well inside 20 frames, so more here changes nothing).
+ * TTS_PREROLL_FRAMES is codec lead-in: the TLV320AIC3254 headphone driver
+ * holds itself in slow power-up mode while its AC-coupling cap charges
+ * (AudioCodec.c, AUDIOCODEC_HP_STARTUP), so speech sent during that window
+ * is inaudible even though the I2S stream carries it. Both are frame counts
+ * because the sink is paced in frames; the pre-roll only has to cover the
+ * ramp, which is set by AUDIOCODEC_HP_STARTUP -- keep the two in step when
+ * retuning that register. Override either at the compiler prompt to sweep. */
+#ifndef TTS_PRIMER_FRAMES
+#define TTS_PRIMER_FRAMES 20
+#endif
+#ifndef TTS_PREROLL_FRAMES
+#define TTS_PREROLL_FRAMES 8
+#endif
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -569,14 +587,10 @@ static synth_t g_synth;
 static int render_phrases(synth_t *s, const char *text) {
   static phrase_t ph;
   const frame_t pause = {183.0f, 0.0f, {0}, false, 0.0f};
-  /* The first 20 frames prime the synthesis excitation history (its 384-sample
-   * window fully settles well before that, so extra silent frames here do not
-   * change the first phrase). The remaining ~350 frames are a codec
-   * stabilization pre-roll: the TLV320AIC3254 headphone amplifier ramps up over
-   * several time constants after power-up (~1.5-2 s with the board's HP
-   * coupling cap), so without this lead-in silence the first ~1.5 s of speech
-   * is inaudible even though the I2S stream carries it. Total ~1.85 s. */
-  for (int i = 0; i < 20 + 350; i++) synth_process_frame(s, &pause);
+  /* Primer + codec pre-roll; see the TTS_PRIMER_FRAMES / TTS_PREROLL_FRAMES
+   * defines at the top of this file. */
+  for (int i = 0; i < TTS_PRIMER_FRAMES + TTS_PREROLL_FRAMES; i++)
+    synth_process_frame(s, &pause);
 
   tok_state_t st;
   tts_tok_init(&st, text);

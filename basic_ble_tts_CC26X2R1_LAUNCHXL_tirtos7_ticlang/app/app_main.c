@@ -68,9 +68,11 @@ extern bStatus_t TtsAudio_start(void);
 BLEAppUtil_GeneralParams_t appMainParams =
 {
     .taskPriority = 1,
-    /* 2 KB: the GATT write callback chain (writeAttrCB -> TtsProfile_changeCB
-     * -> TtsAudio_speak -> Task_create) is deeper than the default 1 KB and
-     * would overflow the BLE app task stack. */
+    /* 2 KB: headroom for the GATT write callback chain (writeAttrCB ->
+     * TtsProfile_changeCB) and the BLE app task's event handling. The TTS
+     * render itself runs on a separate resident worker task (see
+     * app_tts_audio.c), so changeCB only copies to a mailbox and posts a
+     * semaphore — but keep the stack at 2 KB as a safety margin. */
     .taskStackSize = 2048,
     .profileRole = (BLEAppUtil_Profile_Roles_e)(HOST_CONFIG),
     .addressMode = DEFAULT_ADDRESS_MODE,

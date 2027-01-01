@@ -50,6 +50,32 @@
 #include "TI3254.h"
 
 /*********************************************************************
+ * LOCAL DEFINES
+ */
+
+/* Headphone driver slow-power-up ramp (Page 1, Register 20 / 0x14).
+ *
+ * The HP outputs are AC-coupled through a series capacitor, so the driver
+ * holds itself in slow power-up mode for N * Rpop * Cc seconds while that cap
+ * charges to common mode; releasing it early makes an audible pop. TI's
+ * reference script (SLAA408A section 4) programs 0x25 there -- N = 5.0 time
+ * constants with Rpop = 6k -- which is ~1.4 s with the 47 uF cap that value
+ * assumes. That ramp is the reason tts/synth.c ships a ~1.85 s silence
+ * pre-roll, and it is sized for a 32 ohm headphone load (SLAA408A Eq. 1 and
+ * Table 2-3), not for the low-impedance load this board drives.
+ *
+ * Tunable so the N-vs-pop tradeoff can be settled on the bench: lower is
+ * faster to first sound and more likely to pop.
+ *   0x25  N = 5.0 (~1.4 s)  TI reference default, pop-free into 32 ohm
+ *   0x15  N = 1.0 (~280 ms)
+ *   0x05  N = 0.5 (~140 ms)
+ *   0x04  N = 0   slow power-up disabled -- fastest, expect a pop
+ * Override at the compiler prompt to sweep without editing. */
+#ifndef AUDIOCODEC_HP_STARTUP
+#define AUDIOCODEC_HP_STARTUP 0x15
+#endif
+
+/*********************************************************************
  * LOCAL VARIABLES
  */
 
@@ -258,11 +284,10 @@ int AudioCodec_config(unsigned char codecId,
 
             if (speaker & AudioCodec_SPEAKER_HP)
             {
-                // De-pop: 5 time constants, 6k resistance
-                AudioCodec_regWrite(TI3254_HP_DRV_START_UP_CTRL_REG, 0x25); // Headphone ramps power up time is
-                                                                            // determined with 6k resistance, Headphone
-                                                                            // ramps power up slowly in 5.0 time
-                                                                            // constants
+                // De-pop: ramp length selectable, see AUDIOCODEC_HP_STARTUP.
+                AudioCodec_regWrite(TI3254_HP_DRV_START_UP_CTRL_REG, AUDIOCODEC_HP_STARTUP); // Slow power-up time is
+                                                                            // N time constants at 6k resistance
+                                                                            // (N from AUDIOCODEC_HP_STARTUP, D5-D2).
 
                 // Route LDAC/RDAC to HPL/HPR
                 AudioCodec_regWrite(TI3254_HPL_ROUTING_SEL_REG, 0x08); // Left Channel DAC reconstruction filter's
